@@ -7,9 +7,9 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from .config import settings, UPLOAD_DIR, OUTPUT_DIR, STATIC_DIR
 from .highlights import suggest_highlights
-from .video import probe_duration, transcribe, write_srt, render_vertical_clip
+from .video import probe_duration, transcribe, write_srt, render_vertical_clip, download_youtube_video, validate_youtube_url
 
-app = FastAPI(title="AI Video Clipper", version="0.1.0")
+app = FastAPI(title="AI Video Clipper", version="0.2.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 JOBS: dict[str, dict[str, Any]] = {}
 ALLOWED = {".mp4", ".mov", ".mkv", ".webm"}
@@ -20,7 +20,7 @@ async def home():
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "service": "AI Video Clipper", "version": "0.1.0"}
+    return {"ok": True, "service": "AI Video Clipper", "version": "0.2.0"}
 
 async def save_upload(file: UploadFile, target: Path) -> None:
     total = 0
@@ -60,16 +60,43 @@ def process_job(job_id: str, source: Path, clip_length: int, max_clips: int, lan
     finally:
         source.unlink(missing_ok=True)
 
-@app.post("/api/jobs")
-async def create_job(background_tasks: BackgroundTasks, file: UploadFile = File(...), clip_length: int = Form(45), max_clips: int = Form(8), language: str = Form("")):
-    suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in ALLOWED: raise HTTPException(status_code=400, detail="Upload MP4, MOV, MKV, or WEBM")
+def download_and_process_job(job_id: str, url: str, clip_length: int, max_clips: int, language: str | None) -> None:
+    source_base = UPLOAD_DIR / job_id
+    try:
+        JOBS[job_id]["status"] = "downloading_source"
+        source = download_youtube_video(url, source_base, settings.max_upload_mb)
+        JOBS[job_id]["source_title"] = source.name
+        process_job(job_id, source, clip_length, max_clips, language)
+    except Exception as exc:
+        JOBS[job_id].update(status="failed", error=str(exc))
+
+def validate_options(clip_length: int, max_clips: int) -> None:
     if not 20 <= clip_length <= 90: raise HTTPException(status_code=400, detail="Clip length must be 20–90 seconds")
     if not 1 <= max_clips <= 20: raise HTTPException(status_code=400, detail="Choose 1–20 clips")
+
+@app.post("/api/jobs")
+async def create_job(background_tasks: BackgroundTasks, file: UploadFile = File(...), clip_length: int = Form(45), max_clips: int = Form(8), language: str = Form("")):
+    validate_options(clip_length, max_clips)
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in ALLOWED: raise HTTPException(status_code=400, detail="Upload MP4, MOV, MKV, or WEBM")
     job_id = uuid.uuid4().hex; source = UPLOAD_DIR / f"{job_id}{suffix}"
     await save_upload(file, source)
-    JOBS[job_id] = {"id": job_id, "status": "queued", "clips": []}
+    JOBS[job_id] = {"id": job_id, "status": "queued", "clips": [], "source_type": "upload"}
     background_tasks.add_task(process_job, job_id, source, clip_length, max_clips, language.strip() or None)
+    return {"job_id": job_id, "status": "queued"}
+
+@app.post("/api/jobs/from-youtube")
+async def create_youtube_job(background_tasks: BackgroundTasks, url: str = Form(...), authorized: bool = Form(False), clip_length: int = Form(45), max_clips: int = Form(8), language: str = Form("")):
+    validate_options(clip_length, max_clips)
+    if not authorized:
+        raise HTTPException(status_code=400, detail="Confirm that you own this video or have permission to download and edit it.")
+    try:
+        safe_url = validate_youtube_url(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    job_id = uuid.uuid4().hex
+    JOBS[job_id] = {"id": job_id, "status": "queued", "clips": [], "source_type": "youtube"}
+    background_tasks.add_task(download_and_process_job, job_id, safe_url, clip_length, max_clips, language.strip() or None)
     return {"job_id": job_id, "status": "queued"}
 
 @app.get("/api/jobs/{job_id}")
