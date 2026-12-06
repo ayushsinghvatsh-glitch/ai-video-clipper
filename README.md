@@ -35,7 +35,7 @@ Install FFmpeg and confirm `ffmpeg -version` works in a new terminal.
 4. Download clips individually or together as ZIP.
 
 ## Notes
-- Default Whisper model is `small`. For an 8 GB RAM laptop, set `WHISPER_MODEL=base` in .env for a lighter start.
+- Default Whisper model is `base`, a lighter starting point for an 8 GB RAM laptop. The first run downloads the model once.
 - This first version ranks moments by transcript/speech density. It does not promise virality. Semantic scoring and face tracking can be added later.
 - This is a local development MVP. Before public deployment add authentication, quotas, persistent job storage, rate limits, and private object storage.
 - Process only videos you have rights and permission to use.
