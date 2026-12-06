@@ -1,12 +1,69 @@
 import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse, parse_qs
+import re
 
 def _run(args: list[str]) -> str:
     proc = subprocess.run(args, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr[-2500:] or "Media command failed")
     return proc.stdout
+
+def validate_youtube_url(url: str) -> str:
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    allowed_hosts = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
+    if parsed.scheme != "https" or host not in allowed_hosts:
+        raise ValueError("Paste a valid HTTPS YouTube video link.")
+    video_id = ""
+    if host == "youtu.be":
+        video_id = parsed.path.strip("/").split("/")[0]
+    elif parsed.path == "/watch":
+        video_id = parse_qs(parsed.query).get("v", [""])[0]
+    else:
+        match = re.match(r"^/(?:shorts|live|embed)/([A-Za-z0-9_-]{11})(?:/|$)", parsed.path)
+        if match:
+            video_id = match.group(1)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        raise ValueError("Use a single YouTube video URL, not a channel, playlist, or search link.")
+    if "list" in parse_qs(parsed.query):
+        raise ValueError("Playlist links are not supported. Paste one video's URL.")
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+def download_youtube_video(url: str, target: Path, max_upload_mb: int) -> Path:
+    from yt_dlp import YoutubeDL
+    safe_url = validate_youtube_url(url)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    max_bytes = max_upload_mb * 1024 * 1024
+
+    def size_guard(data: dict[str, Any]) -> None:
+        if data.get("status") == "downloading" and (data.get("downloaded_bytes") or 0) > max_bytes:
+            raise RuntimeError(f"Video exceeds the configured {max_upload_mb} MB limit.")
+
+    options = {
+        "format": "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+        "outtmpl": str(target.with_suffix("")) + ".%(ext)s",
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "max_filesize": max_bytes,
+        "quiet": True,
+        "no_warnings": True,
+        "progress_hooks": [size_guard],
+        "restrictfilenames": True,
+    }
+    with YoutubeDL(options) as ydl:
+        info = ydl.extract_info(safe_url, download=True)
+        prepared = Path(ydl.prepare_filename(info))
+    possible = [prepared.with_suffix(".mp4"), prepared]
+    possible.extend(target.parent.glob(target.stem + ".*"))
+    for candidate in possible:
+        if candidate.is_file() and candidate.suffix.lower() in {".mp4", ".mkv", ".webm"}:
+            if candidate.stat().st_size > max_bytes:
+                candidate.unlink(missing_ok=True)
+                raise RuntimeError(f"Video exceeds the configured {max_upload_mb} MB limit.")
+            return candidate
+    raise RuntimeError("YouTube download finished, but the video file could not be located. Try another video.")
 
 def probe_duration(source: Path) -> float:
     out = _run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(source)])
